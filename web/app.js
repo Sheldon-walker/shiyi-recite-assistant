@@ -26,6 +26,13 @@ const expandedAnalyses = new Set();
 const pendingQuotes = new Map();
 // 正在编辑的用户消息：值为消息序号，发送后清除其后的对话。
 const pendingEdits = new Map();
+// 面板状态键：同一条内容可能同时有「AI 解析」和「AI 对话」两个面板，需分开记。
+function panelKey(container, id) {
+  return (container === 'chat' ? 'chat:' : 'analysis:') + id;
+}
+function isChatContainer(container) {
+  return container === 'chat';
+}
 
 const darkQuery = window.matchMedia('(prefers-color-scheme: dark)');
 
@@ -202,21 +209,26 @@ function renderMarkdown(text) {
   return html.join('');
 }
 
-function analysisMessages(analysis) {
+function analysisMessages(analysis, container = 'analysis') {
   if (Array.isArray(analysis.messages) && analysis.messages.length) {
-    return analysis.messages;
+    return analysis.messages.filter((m) => m && String(m.content || '').trim());
   }
+  if (container === 'chat') return [];
   return [{ role: 'assistant', content: String(analysis.text || '') }];
 }
 
-function analysisPanelHtml(id, analysis) {
-  if (!analysis || !analysis.text) return '';
-  const open = expandedAnalyses.has(id);
+function analysisPanelHtml(id, analysis, container = 'analysis') {
+  if (!analysis) return '';
+  // 解析面板需要 text；独立对话容器允许 messages 为空时也存在（由调用方判断）。
+  if (container === 'analysis' && !analysis.text) return '';
+  const isChat = container === 'chat';
+  const key = panelKey(container, id);
+  const open = expandedAnalyses.has(key);
   const meta = [analysis.model || 'DeepSeek', formatAnalysisTime(analysis.createdAt)]
     .filter(Boolean).map(esc).join(' · ');
-  const messages = analysisMessages(analysis);
-  const quote = pendingQuotes.get(id) || '';
-  const editIndex = pendingEdits.get(id);
+  const messages = analysisMessages(analysis, container);
+  const quote = pendingQuotes.get(key) || '';
+  const editIndex = pendingEdits.get(key);
   const messageHtml = messages.map((msg, index) => {
     const isUser = msg.role === 'user';
     return `
@@ -227,26 +239,32 @@ function analysisPanelHtml(id, analysis) {
       </div>
       <div class="msg-actions">
         ${isUser
-          ? `<button class="msg-action" type="button" data-action="msg-edit" data-id="${esc(id)}" data-index="${index}">编辑</button>
-             <button class="msg-action danger" type="button" data-action="msg-delete" data-id="${esc(id)}" data-index="${index}">删除</button>`
-          : `<button class="msg-action" type="button" data-action="msg-regenerate" data-id="${esc(id)}" data-index="${index}">重新生成</button>
-             <button class="msg-action danger" type="button" data-action="clear-analysis" data-id="${esc(id)}">清除缓存</button>`}
+          ? `<button class="msg-action" type="button" data-action="msg-edit" data-id="${esc(id)}" data-container="${container}" data-index="${index}">编辑</button>
+             <button class="msg-action danger" type="button" data-action="msg-delete" data-id="${esc(id)}" data-container="${container}" data-index="${index}">删除</button>`
+          : `${isChat ? '' : `<button class="msg-action" type="button" data-action="msg-regenerate" data-id="${esc(id)}" data-index="${index}">重新生成</button>`}
+             <button class="msg-action danger" type="button" data-action="msg-clear-one" data-id="${esc(id)}" data-container="${container}" data-index="${index}">清除缓存</button>`}
       </div>
     </div>`;
   }).join('');
 
+  const emptyHint = isChat && !messages.length
+    ? '<div class="chat-empty">还没有对话，直接输入问题开始吧。</div>'
+    : '';
   return `
-    <div class="analysis-card ${open ? 'open' : ''}" data-analysis-id="${esc(id)}">
-      <button class="analysis-head" type="button" data-action="toggle-analysis" data-id="${esc(id)}" aria-expanded="${open}">
-        <span class="analysis-title">AI 解析</span>
-        <span class="analysis-meta">${meta}</span>
-        <span class="analysis-chevron">▾</span>
-      </button>
+    <div class="analysis-card ${open ? 'open' : ''}" data-analysis-id="${esc(id)}" data-container="${container}">
+      <div class="analysis-head">
+        <button class="analysis-head-toggle" type="button" data-action="toggle-analysis" data-id="${esc(id)}" aria-expanded="${open}">
+          <span class="analysis-title">${isChat ? 'AI 对话' : 'AI 解析'}</span>
+          <span class="analysis-meta">${meta}</span>
+        </button>
+        ${isChat ? `<button class="analysis-clear" type="button" data-action="clear-chat" data-id="${esc(id)}" title="清除整段对话">清除</button>` : ''}
+        <span class="analysis-chevron" data-action="toggle-analysis" data-id="${esc(id)}">▾</span>
+      </div>
       <div class="analysis-body" ${open ? '' : 'hidden'}>
-        <div class="chat-messages">${messageHtml}</div>
+        <div class="chat-messages">${messageHtml}${emptyHint}</div>
         <div class="chat-compose">
           <div class="chat-edit-notice" ${editIndex === undefined ? 'hidden' : ''}>
-            <span>正在编辑第 <b class="edit-index">${editIndex === undefined ? '' : editIndex + 1}</b> 条追问，发送后其后的对话会清除并重来</span>
+            <span>正在编辑第 <b class="edit-index">${editIndex === undefined ? '' : editIndex + 1}</b> 条消息，发送后其后的对话会清除并重来</span>
             <button type="button" data-action="cancel-edit">取消</button>
           </div>
           <div class="chat-quote-preview" ${quote ? '' : 'hidden'}>
@@ -255,20 +273,21 @@ function analysisPanelHtml(id, analysis) {
             <button class="quote-clear" type="button" data-action="clear-quote" aria-label="取消引用">×</button>
           </div>
           <div class="chat-input-row">
-            <textarea class="chat-input" rows="1" placeholder="就这段解析追问…"></textarea>
-            <button class="btn btn-primary btn-sm" type="button" data-action="chat-send" data-id="${esc(id)}">发送</button>
+            <textarea class="chat-input" rows="1" placeholder="${isChat ? '就这条背诵内容提问…' : '就这段解析追问…'}"></textarea>
+            <button class="btn btn-primary btn-sm" type="button" data-action="chat-send" data-id="${esc(id)}" data-container="${container}">发送</button>
           </div>
-          <p class="field-help">划选 AI 回复可直接引用并追问。追问会调用 DeepSeek 接口，按用量计费。</p>
+          <p class="field-help">划选 AI 回复可直接引用并追问。${isChat ? '直接对话会带上这条背诵内容的标题和备注作为背景。' : ''}调用接口按用量计费。</p>
         </div>
       </div>
     </div>`;
 }
 
-function showQuoteToolbar(rect, text, id) {
+function showQuoteToolbar(rect, text, id, container = 'analysis') {
   const bar = $('#quote-toolbar');
   if (!bar) return;
   bar.dataset.quote = text;
   bar.dataset.id = id;
+  bar.dataset.container = container;
   bar.hidden = false;
   const x = Math.min(window.innerWidth - 70, Math.max(70, rect.left + rect.width / 2));
   bar.style.left = `${x}px`;
@@ -293,6 +312,7 @@ function renderToday() {
           <span class="meta-text">${esc(task.createdText)}</span>
           <button class="btn btn-ghost btn-sm" type="button" data-action="edit" data-id="${esc(task.itemId)}">编辑</button>
           ${firstOfItem && !task.analysis ? `<button class="btn btn-sm" type="button" data-action="analyze" data-id="${esc(task.itemId)}">AI 解析</button>` : ''}
+          ${firstOfItem ? `<button class="btn btn-sm" type="button" data-action="start-chat" data-id="${esc(task.itemId)}">对话</button>` : ''}
         </div>
         ${task.note ? `<p class="task-note">${esc(task.note)}</p>` : ''}
       </div>
@@ -301,7 +321,7 @@ function renderToday() {
           <input type="checkbox" aria-label="完成"><span class="check-box">✓</span><span class="check-label">完成</span>
         </label>
       </div>
-      ${firstOfItem ? analysisPanelHtml(task.itemId, task.analysis) : ''}
+      ${firstOfItem ? (analysisPanelHtml(task.itemId, task.analysis) + (task.chat ? analysisPanelHtml(task.itemId, task.chat, 'chat') : '')) : ''}
     </article>`;
   }).join('');
 
@@ -366,7 +386,7 @@ function refreshPlanList() {
         <div class="node-date">${esc(node.dateText)}</div>
         <div class="node-status">${esc(node.statusText)}</div>
       </div>`).join('');
-    const analysisHtml = analysisPanelHtml(plan.id, plan.analysis);
+    const analysisHtml = analysisPanelHtml(plan.id, plan.analysis) + (plan.chat ? analysisPanelHtml(plan.id, plan.chat, 'chat') : '');
     return `
       <article class="plan-card">
         <div class="plan-head">
@@ -383,6 +403,7 @@ function refreshPlanList() {
             <button class="btn btn-sm" type="button" data-action="edit" data-id="${esc(plan.id)}">编辑</button>
             <button class="btn btn-sm" type="button" data-action="timeline" data-id="${esc(plan.id)}">时间轴</button>
             ${plan.analysis ? '' : `<button class="btn btn-sm" type="button" data-action="analyze" data-id="${esc(plan.id)}">AI 解析</button>`}
+            <button class="btn btn-sm" type="button" data-action="start-chat" data-id="${esc(plan.id)}">对话</button>
             <button class="btn btn-sm btn-danger-ghost" type="button" data-action="delete" data-id="${esc(plan.id)}">删除</button>
           </div>
         </div>
@@ -441,7 +462,7 @@ function renderAll() {
       </div>`).join('');
 
     const analysis = plan.analysis;
-    const analysisHtml = analysisPanelHtml(plan.id, analysis);
+    const analysisHtml = analysisPanelHtml(plan.id, analysis) + (plan.chat ? analysisPanelHtml(plan.id, plan.chat, 'chat') : '');
 
     return `
       <article class="plan-card">
@@ -459,6 +480,7 @@ function renderAll() {
             <button class="btn btn-sm" type="button" data-action="edit" data-id="${esc(plan.id)}">编辑</button>
             <button class="btn btn-sm" type="button" data-action="timeline" data-id="${esc(plan.id)}">时间轴</button>
             ${plan.analysis ? '' : `<button class="btn btn-sm" type="button" data-action="analyze" data-id="${esc(plan.id)}">AI 解析</button>`}
+            <button class="btn btn-sm" type="button" data-action="start-chat" data-id="${esc(plan.id)}">对话</button>
             <button class="btn btn-sm btn-danger-ghost" type="button" data-action="delete" data-id="${esc(plan.id)}">删除</button>
           </div>
         </div>
@@ -1287,6 +1309,7 @@ function detectQuoteSelection() {
     range.getBoundingClientRect(),
     text,
     card ? card.dataset.analysisId : '',
+    card ? card.dataset.container : 'analysis',
   );
 }
 
@@ -1303,9 +1326,10 @@ document.addEventListener('click', (event) => {
   if (ask && bar) {
     const id = bar.dataset.id || '';
     const text = bar.dataset.quote || '';
-    pendingQuotes.set(id, text);
+    const container = bar.dataset.container || 'analysis';
+    pendingQuotes.set(panelKey(container, id), text);
     const card = Array.from(contentEl.querySelectorAll('.analysis-card'))
-      .find((el) => el.dataset.analysisId === id);
+      .find((el) => el.dataset.analysisId === id && el.dataset.container === container);
     if (card) {
       const preview = $('.chat-quote-preview', card);
       const label = preview ? $('.chat-quote-text', preview) : null;
@@ -1404,14 +1428,39 @@ contentEl.addEventListener('click', async (event) => {
     case 'toggle-analysis': {
       const card = button.closest('.analysis-card');
       if (!card) break;
+      const container = card.dataset.container || 'analysis';
+      const key = panelKey(container, id);
       const open = card.classList.toggle('open');
       const body = $('.analysis-body', card);
-      const actions = $('.analysis-actions', card);
       if (body) body.hidden = !open;
-      if (actions) actions.hidden = !open;
-      button.setAttribute('aria-expanded', String(open));
-      if (open) expandedAnalyses.add(id);
-      else expandedAnalyses.delete(id);
+      const toggle = $('.analysis-head-toggle', card);
+      if (toggle) toggle.setAttribute('aria-expanded', String(open));
+      if (open) expandedAnalyses.add(key);
+      else expandedAnalyses.delete(key);
+      break;
+    }
+    case 'start-chat': {
+      if (button.disabled) return;
+      button.disabled = true;
+      try {
+        await call('start_chat', id);
+        expandedAnalyses.add(panelKey('chat', id));
+        await loadState({ preserveScroll: true });
+        // 展开并聚焦新打开的对输入框
+        const card = Array.from(contentEl.querySelectorAll('.analysis-card'))
+          .find((el) => el.dataset.analysisId === id && el.dataset.container === 'chat');
+        if (card) {
+          card.classList.add('open');
+          const body = $('.analysis-body', card);
+          if (body) body.hidden = false;
+          const input = $('.chat-input', card);
+          if (input) setTimeout(() => input.focus(), 60);
+        }
+      } catch (error) {
+        showToast(String(error.message || error), 'error');
+      } finally {
+        if (document.body.contains(button)) button.disabled = false;
+      }
       break;
     }
     case 'msg-regenerate': {
@@ -1424,7 +1473,7 @@ contentEl.addEventListener('click', async (event) => {
         if (!result.ok) {
           showToast(result.message || '重新生成失败', 'error');
         } else {
-          expandedAnalyses.add(id);
+          expandedAnalyses.add(panelKey('analysis', id));
           await loadState({ preserveScroll: true });
           if (result.message) showToast(result.message, 'success');
         }
@@ -1441,14 +1490,39 @@ contentEl.addEventListener('click', async (event) => {
     case 'msg-delete': {
       if (button.disabled) return;
       button.disabled = true;
+      const container = button.dataset.container || 'analysis';
       try {
-        const result = await call('delete_chat_message', id, Number(button.dataset.index));
+        // 独立对话里的用户消息也用单条删除（不带回复）；解析对话保留原语义。
+        const result = container === 'chat'
+          ? await call('delete_single_message', id, Number(button.dataset.index), 'chat')
+          : await call('delete_chat_message', id, Number(button.dataset.index));
         if (!result.ok) {
           showToast(result.message || '删除失败', 'error');
         } else {
-          expandedAnalyses.add(id);
+          expandedAnalyses.add(panelKey(container, id));
           await loadState({ preserveScroll: true });
           if (result.message) showToast(result.message, 'success');
+        }
+      } catch (error) {
+        showToast(String(error.message || error), 'error');
+      } finally {
+        if (document.body.contains(button)) button.disabled = false;
+      }
+      break;
+    }
+    case 'msg-clear-one': {
+      // 「清除缓存」只删这一条消息，不动整段对话。
+      if (button.disabled) return;
+      button.disabled = true;
+      const container = button.dataset.container || 'analysis';
+      try {
+        const result = await call('delete_single_message', id, Number(button.dataset.index), container);
+        if (!result.ok) {
+          showToast(result.message || '删除失败', 'error');
+        } else {
+          expandedAnalyses.add(panelKey(container, id));
+          await loadState({ preserveScroll: true });
+          showToast('已清除这条消息', 'success');
         }
       } catch (error) {
         showToast(String(error.message || error), 'error');
@@ -1463,8 +1537,9 @@ contentEl.addEventListener('click', async (event) => {
       const content = msg ? $('.chat-content', msg) : null;
       const text = content ? content.textContent.trim() : '';
       const index = Number(button.dataset.index);
-      pendingEdits.set(id, index);
-      pendingQuotes.delete(id);
+      const container = button.dataset.container || 'analysis';
+      pendingEdits.set(panelKey(container, id), index);
+      pendingQuotes.delete(panelKey(container, id));
       const input = card ? $('.chat-input', card) : null;
       if (input) {
         input.value = text;
@@ -1484,7 +1559,8 @@ contentEl.addEventListener('click', async (event) => {
     case 'cancel-edit': {
       const card = button.closest('.analysis-card');
       const cardId = card ? card.dataset.analysisId : '';
-      pendingEdits.delete(cardId);
+      const cardContainer = card ? (card.dataset.container || 'analysis') : 'analysis';
+      pendingEdits.delete(panelKey(cardContainer, cardId));
       const notice = card ? $('.chat-edit-notice', card) : null;
       if (notice) notice.hidden = true;
       const input = card ? $('.chat-input', card) : null;
@@ -1502,19 +1578,26 @@ contentEl.addEventListener('click', async (event) => {
       }
       const preview = $('.chat-quote-preview:not([hidden])', card);
       const quote = preview ? ($('.chat-quote-text', preview)?.textContent || '') : '';
+      const container = button.dataset.container || 'analysis';
+      const key = panelKey(container, id);
       button.disabled = true;
       button.textContent = '发送中…';
       try {
-        const editIndex = pendingEdits.get(id);
-        const result = editIndex === undefined
-          ? await call('chat_analysis', id, text, quote)
-          : await call('edit_chat', id, editIndex, text);
+        const editIndex = pendingEdits.get(key);
+        let result;
+        if (isChatContainer(container)) {
+          result = await call('chat_direct', id, text, quote);
+        } else {
+          result = editIndex === undefined
+            ? await call('chat_analysis', id, text, quote)
+            : await call('edit_chat', id, editIndex, text);
+        }
         if (!result.ok) {
           showToast(result.message || '发送失败', 'error');
         } else {
-          pendingQuotes.delete(id);
-          pendingEdits.delete(id);
-          expandedAnalyses.add(id);
+          pendingQuotes.delete(key);
+          pendingEdits.delete(key);
+          expandedAnalyses.add(key);
           await loadState({ preserveScroll: true });
           if (result.message) showToast(result.message, 'success');
         }
@@ -1531,7 +1614,8 @@ contentEl.addEventListener('click', async (event) => {
     case 'clear-quote': {
       const card = button.closest('.analysis-card');
       if (card) {
-        pendingQuotes.delete(card.dataset.analysisId);
+        const key = panelKey(card.dataset.container || 'analysis', card.dataset.analysisId);
+        pendingQuotes.delete(key);
         const preview = $('.chat-quote-preview', card);
         if (preview) preview.hidden = true;
       }
@@ -1549,7 +1633,7 @@ contentEl.addEventListener('click', async (event) => {
           showToast(result.message || '生成失败', 'error');
         } else {
           // 生成后自动展开，今日复习与全部计划共用同一份缓存。
-          expandedAnalyses.add(id);
+          expandedAnalyses.add(panelKey('analysis', id));
           await loadState({ preserveScroll: true });
           if (result.message) showToast(result.message, 'success');
         }
@@ -1566,8 +1650,19 @@ contentEl.addEventListener('click', async (event) => {
     case 'clear-analysis': {
       try {
         const result = await call('clear_analysis', id);
-        expandedAnalyses.delete(id);
+        expandedAnalyses.delete(panelKey('analysis', id));
         await handleResult(result);
+      } catch (error) {
+        showToast(String(error.message || error), 'error');
+      }
+      break;
+    }
+    case 'clear-chat': {
+      try {
+        const result = await call('clear_chat', id);
+        expandedAnalyses.delete(panelKey('chat', id));
+        await loadState({ preserveScroll: true });
+        showToast(result.message || (result.ok ? '已清除对话' : '清除失败'), result.ok ? 'success' : 'error');
       } catch (error) {
         showToast(String(error.message || error), 'error');
       }

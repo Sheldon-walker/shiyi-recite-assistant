@@ -480,6 +480,18 @@ def normalize_data(raw: Any) -> dict[str, Any]:
                     ),
                 }
 
+        # 独立对话容器：与 AI 解析解耦，允许不生成解析就直接对话。
+        chat = None
+        raw_chat = raw_item.get("chat")
+        if isinstance(raw_chat, dict):
+            chat_messages = sanitize_chat_messages(raw_chat.get("messages"))
+            if chat_messages:
+                chat = {
+                    "messages": chat_messages,
+                    "model": str(raw_chat.get("model", "") or ""),
+                    "createdAt": str(raw_chat.get("createdAt", "") or ""),
+                }
+
         data["items"].append({
             "id": item_id,
             "title": title,
@@ -489,6 +501,7 @@ def normalize_data(raw: Any) -> dict[str, Any]:
             "interval_days": interval_days,
             "reviews": reviews,
             "analysis": analysis,
+            "chat": chat,
         })
 
     finalize_types()
@@ -674,6 +687,7 @@ class ReviewCore:
                 "overdueDays": overdue_days,
                 "dueText": "今天到期" if overdue_days == 0 else f"已逾期 {overdue_days} 天",
                 "analysis": item.get("analysis"),
+                "chat": item.get("chat"),
             })
 
         plans_view: list[dict[str, Any]] = []
@@ -718,6 +732,7 @@ class ReviewCore:
                 "type": recite_type_label(item),
                 "reciteType": recite_type_label(item),
                 "analysis": item.get("analysis"),
+                "chat": item.get("chat"),
                 "createdText": format_created_at(item.get("created_at")),
                 "intervals": intervals,
                 "intervalText": format_interval_summary(intervals),
@@ -854,6 +869,7 @@ class ReviewCore:
             "interval_days": validated,
             "reviews": reviews,
             "analysis": None,
+            "chat": None,
         }
         self.data["items"].insert(0, item)
         if not self._save_data():
@@ -1242,6 +1258,125 @@ class ReviewCore:
             item["analysis"] = old_analysis
             return fail("清除失败，请检查目录是否可写")
         return ok("已清除解析缓存")
+
+    # ---------------- 直接对话（独立于 AI 解析） ----------------
+    def ensure_chat(self, item_id: str) -> dict[str, Any]:
+        """确保条目有独立对话容器，已存在则直接返回。"""
+        item = self.find_item(item_id)
+        if item is None:
+            return fail("这条内容已经不存在，请刷新后重试")
+        if isinstance(item.get("chat"), dict):
+            return ok(chat=item["chat"])
+        old_chat = item.get("chat")
+        item["chat"] = {
+            "messages": [],
+            "model": "",
+            "createdAt": datetime.now().astimezone().isoformat(timespec="seconds"),
+        }
+        if not self._save_data():
+            item["chat"] = old_chat
+            return fail("创建对话失败，请检查目录是否可写")
+        return ok(chat=item["chat"])
+
+    def append_direct_chat(
+        self,
+        item_id: str,
+        question: Any,
+        answer: Any,
+        quote: Any = "",
+        model: str = "",
+    ) -> dict[str, Any]:
+        """把一轮直接对话追加到独立对话容器。"""
+        item = self.find_item(item_id)
+        if item is None:
+            return fail("这条内容已经不存在，请刷新后重试")
+        chat = item.get("chat")
+        if not isinstance(chat, dict):
+            chat = {"messages": [], "model": "", "createdAt": ""}
+            item["chat"] = chat
+
+        clean_question = str(question or "").strip()
+        clean_answer = str(answer or "").strip()
+        if not clean_question:
+            return fail("请输入对话内容")
+        if not clean_answer:
+            return fail("AI 没有返回回复内容")
+
+        user_msg: dict[str, str] = {"role": "user", "content": clean_question[:2000]}
+        clean_quote = str(quote or "").strip()
+        if clean_quote:
+            user_msg["quote"] = clean_quote[:500]
+        messages = sanitize_chat_messages(chat.get("messages"))
+        messages.extend([user_msg, {"role": "assistant", "content": clean_answer[:8000]}])
+        messages = trim_chat_messages(messages)
+
+        old_chat = copy.deepcopy(chat)
+        chat["messages"] = messages
+        if model:
+            chat["model"] = str(model)[:100]
+        if not chat.get("createdAt"):
+            chat["createdAt"] = datetime.now().astimezone().isoformat(timespec="seconds")
+        if not self._save_data():
+            item["chat"] = old_chat
+            return fail("对话内容保存失败，请检查目录是否可写")
+        return ok("回复已保存")
+
+    def delete_single_message(
+        self,
+        item_id: str,
+        index: int,
+        container: str = "chat",
+    ) -> dict[str, Any]:
+        """只删除指定容器里的某一条消息，不碰其他消息或整份对话。"""
+        item = self.find_item(item_id)
+        if item is None:
+            return fail("这条内容已经不存在，请刷新后重试")
+        if container == "analysis":
+            holder = item.get("analysis")
+        else:
+            holder = item.get("chat")
+        if not isinstance(holder, dict):
+            return fail("对话不存在")
+        messages = holder.get("messages") or []
+        try:
+            idx = int(index)
+        except (TypeError, ValueError):
+            return fail("消息序号无效")
+        if idx < 0 or idx >= len(messages):
+            return fail("这条消息已经不存在")
+
+        old_holder = copy.deepcopy(holder)
+        remaining = list(messages)
+        remaining.pop(idx)
+        # 对话容器用原始消息裁剪；解析容器保留初始正文兜底。
+        if container == "analysis":
+            remaining = sanitize_chat_messages(remaining, holder.get("text", ""))
+        else:
+            remaining = trim_chat_messages([
+                m for m in remaining
+                if isinstance(m, dict) and m.get("role") in ("user", "assistant")
+                and str(m.get("content") or "").strip()
+            ])
+        holder["messages"] = remaining
+        if not self._save_data():
+            if container == "analysis":
+                item["analysis"] = old_holder
+            else:
+                item["chat"] = old_holder
+            return fail("删除失败，请检查目录是否可写")
+        return ok("已删除这条消息")
+
+    def clear_chat(self, item_id: str) -> dict[str, Any]:
+        """清空独立对话容器。"""
+        item = self.find_item(item_id)
+        if item is None:
+            return ok()
+        old_chat = item.get("chat")
+        item["chat"] = None
+        if not self._save_data():
+            item["chat"] = old_chat
+            return fail("清除失败，请检查目录是否可写")
+        return ok("已清除对话")
 
     def refresh(self) -> dict[str, Any]:
         """F5：强制重新取本机日期，让跨天场景自动刷新。"""

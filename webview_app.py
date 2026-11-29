@@ -29,7 +29,7 @@ from typing import Any
 import webview
 
 from ai_client import AIError, build_analysis_prompt, call_deepseek, test_connection
-from core import APP_NAME, APP_VERSION, ICON_FILE, WEB_DIR, ReviewCore
+from core import APP_NAME, APP_VERSION, ICON_FILE, WEB_DIR, ReviewCore, recite_type_label
 
 # 更新检查：对接项目的 GitHub Releases。
 UPDATE_REPO = "Sheldon-walker/shiyi-recite-assistant"
@@ -309,6 +309,84 @@ class Api:
             "analysis": self._core.find_item(item_id)["analysis"],
             "usage": result["usage"],
         }
+
+    @guarded
+    def start_chat(self, item_id: str) -> dict[str, Any]:
+        """为某条背诵内容开启独立对话（不生成解析）。"""
+        return self._core.ensure_chat(item_id)
+
+    @guarded
+    def chat_direct(
+        self, item_id: str, message: str, quote: str = ""
+    ) -> dict[str, Any]:
+        """针对背诵内容直接提问，用标题/备注/类型作背景，无需先生成解析。"""
+        item = self._core.find_item(item_id)
+        if item is None:
+            return {"ok": False, "message": "这条内容已经不存在，请刷新后重试", "kind": "error"}
+        question = str(message or "").strip()
+        if not question:
+            return {"ok": False, "message": "请输入对话内容", "kind": "error"}
+        if len(question) > 1000:
+            return {"ok": False, "message": "对话内容请控制在 1000 字以内", "kind": "error"}
+        clean_quote = str(quote or "").strip()[:500]
+
+        # 确保容器存在
+        self._core.ensure_chat(item_id)
+        chat = self._core.find_item(item_id)["chat"]
+
+        settings = self._core.get_ai_settings()["settings"]
+        base_system = str(settings.get("systemPrompt") or "").strip()
+        # 把背诵内容作为角色背景，直接对话不套用类型解析提示词。
+        context_lines = [f"正在背诵的内容：{item.get('title', '')}"]
+        note = str(item.get("note") or "").strip()
+        if note:
+            context_lines.append(f"备注：{note}")
+        context_lines.append(f"类型：{recite_type_label(item)}")
+        context_lines.append("请围绕这条内容回答用户的提问，回答准确、简洁。")
+        full_system = (base_system + "\n\n" if base_system else "") + "\n".join(context_lines)
+
+        history = []
+        for msg in chat.get("messages") or []:
+            if not isinstance(msg, dict):
+                continue
+            role = msg.get("role")
+            content = str(msg.get("content") or "").strip()
+            if role in ("user", "assistant") and content:
+                if history and history[-1]["role"] == role:
+                    history[-1]["content"] += "\n\n" + content
+                else:
+                    history.append({"role": role, "content": content})
+        if len(history) > 30:
+            history = history[-30:]
+            if history[0]["role"] == "assistant":
+                history = history[1:]
+
+        user_content = question
+        if clean_quote:
+            user_content = f"你引用的内容：\n{clean_quote}\n\n你的提问：{question}"
+        append_user_message(history, user_content)
+
+        result = call_deepseek(settings, system_prompt=full_system, messages=history)
+        saved = self._core.append_direct_chat(
+            item_id, question, result["content"], clean_quote, result["model"]
+        )
+        if not saved["ok"]:
+            return saved
+        return {
+            "ok": True,
+            "message": "已回复",
+            "chat": self._core.find_item(item_id)["chat"],
+            "usage": result["usage"],
+        }
+
+    @guarded
+    def delete_single_message(self, item_id: str, index: int, container: str = "chat") -> dict[str, Any]:
+        """删除某条对话里的单条消息；container=analysis 时作用于解析对话。"""
+        return self._core.delete_single_message(item_id, index, container)
+
+    @guarded
+    def clear_chat(self, item_id: str) -> dict[str, Any]:
+        return self._core.clear_chat(item_id)
 
     @guarded
     def chat_analysis(

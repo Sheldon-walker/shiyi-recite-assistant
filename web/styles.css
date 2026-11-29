@@ -621,15 +621,27 @@ button { cursor: pointer; }
 .analysis-head {
   display: flex; align-items: center; gap: 10px;
   width: 100%;
-  padding: 11px 16px;
+  padding: 4px 16px 4px 4px;
+}
+.analysis-head-toggle {
+  display: flex; align-items: center; gap: 10px;
+  flex: 1; min-width: 0;
+  padding: 8px 12px;
   border: 0; background: transparent;
   font-size: 11px; font-weight: 700; color: var(--accent-text);
   text-align: left; cursor: pointer;
 }
-.analysis-head:hover { background: var(--accent-soft); }
+.analysis-head-toggle:hover { background: var(--accent-soft); border-radius: 8px; }
 .analysis-head .analysis-meta { margin-left: auto; font-size: 10px; font-weight: 400; color: var(--faint); }
-.analysis-chevron { font-size: 11px; color: var(--muted); transition: transform 0.18s; }
+.analysis-clear {
+  flex: 0 0 auto;
+  padding: 3px 9px; border: 1px solid var(--border); border-radius: 6px;
+  background: var(--card); color: var(--muted); font-size: 10px; cursor: pointer;
+}
+.analysis-clear:hover { background: var(--red-soft); color: var(--red); border-color: var(--red-soft); }
+.analysis-chevron { font-size: 11px; color: var(--muted); transition: transform 0.18s; cursor: pointer; padding: 6px; }
 .analysis-card.open .analysis-chevron { transform: rotate(180deg); }
+.chat-empty { padding: 20px 16px; text-align: center; color: var(--faint); font-size: 11px; }
 .analysis-body {
   padding: 0;
   font-size: 12px; line-height: 1.8; color: var(--text);
